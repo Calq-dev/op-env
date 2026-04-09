@@ -1,0 +1,197 @@
+#!/usr/bin/env bash
+# op-env — 1Password-backed secrets management for development workflows.
+# https://github.com/Calq-dev/op-env
+set -euo pipefail
+
+VERSION="0.1.0"
+
+# --- Locate project root and .env.tpl ---
+
+find_tpl() {
+  local dir="$PWD"
+  while [ "$dir" != "/" ]; do
+    if [ -f "$dir/.env.tpl" ]; then
+      echo "$dir"
+      return 0
+    fi
+    dir="$(dirname "$dir")"
+  done
+  return 1
+}
+
+# --- Commands ---
+
+cmd_init() {
+  local tpl=".env.tpl"
+  local gitignore=".gitignore"
+
+  if [ -f "$tpl" ]; then
+    echo "Already exists: $tpl"
+  else
+    cat > "$tpl" <<'TPL'
+# Environment secrets — resolved via 1Password.
+# Run: op-env write
+#
+# Format: VAR_NAME=op://Vault/Item/field
+# Plain values (no op:// prefix) are passed through as-is.
+TPL
+    echo "Created $tpl — add your op:// references."
+  fi
+
+  # Ensure .env is gitignored
+  if [ -f "$gitignore" ]; then
+    if ! grep -qxF '.env' "$gitignore"; then
+      echo '.env' >> "$gitignore"
+      echo "Added .env to $gitignore"
+    fi
+  else
+    echo '.env' > "$gitignore"
+    echo "Created $gitignore with .env entry"
+  fi
+}
+
+cmd_write() {
+  local project_dir
+  project_dir="$(find_tpl)" || { echo "ERROR: No .env.tpl found (searched up from $PWD)" >&2; exit 1; }
+  local tpl="$project_dir/.env.tpl"
+  local out="$project_dir/.env"
+
+  echo "Resolving secrets from 1Password..."
+  op inject -f -i "$tpl" -o "$out"
+  echo "Wrote $out"
+}
+
+cmd_run() {
+  if [ $# -eq 0 ]; then
+    echo "Usage: op-env run <command> [args...]" >&2
+    exit 1
+  fi
+
+  local project_dir
+  project_dir="$(find_tpl)" || { echo "ERROR: No .env.tpl found (searched up from $PWD)" >&2; exit 1; }
+  local env_file="$project_dir/.env"
+  local tpl="$project_dir/.env.tpl"
+
+  if [ -f "$env_file" ]; then
+    set -a
+    # shellcheck disable=SC1090
+    source "$env_file"
+    set +a
+    exec "$@"
+  else
+    echo "No .env found, falling back to op run..." >&2
+    exec op run --env-file="$tpl" -- "$@"
+  fi
+}
+
+cmd_check() {
+  local project_dir
+  project_dir="$(find_tpl)" || { echo "ERROR: No .env.tpl found (searched up from $PWD)" >&2; exit 1; }
+  local tpl="$project_dir/.env.tpl"
+  local env_file="$project_dir/.env"
+
+  local refs=0
+  local plain=0
+  local errors=0
+
+  echo "Checking $tpl"
+  echo ""
+
+  while IFS= read -r line; do
+    # Skip comments and blank lines
+    [[ "$line" =~ ^[[:space:]]*# ]] && continue
+    [[ -z "${line// /}" ]] && continue
+
+    local key="${line%%=*}"
+    local val="${line#*=}"
+
+    if [[ "$val" == op://* ]]; then
+      refs=$((refs + 1))
+      # Validate the op:// reference format (vault/item/field)
+      if [[ ! "$val" =~ ^op://[^/]+/[^/]+/.+ ]]; then
+        echo "  ERROR  $key — malformed reference: $val" >&2
+        errors=$((errors + 1))
+      else
+        echo "  OK     $key → ${val}"
+      fi
+    else
+      plain=$((plain + 1))
+      echo "  PLAIN  $key (not a secret)"
+    fi
+  done < "$tpl"
+
+  echo ""
+  echo "$refs secret ref(s), $plain plain value(s), $errors error(s)"
+
+  if [ "$errors" -gt 0 ]; then
+    exit 1
+  fi
+
+  # Check if .env exists and is fresh
+  if [ -f "$env_file" ]; then
+    if [ "$tpl" -nt "$env_file" ]; then
+      echo ""
+      echo "WARNING: .env.tpl is newer than .env — run 'op-env write' to refresh."
+    else
+      echo ".env is up to date."
+    fi
+  else
+    echo ""
+    echo "No .env found — run 'op-env write' to generate."
+  fi
+}
+
+cmd_clean() {
+  local project_dir
+  project_dir="$(find_tpl)" || { echo "ERROR: No .env.tpl found (searched up from $PWD)" >&2; exit 1; }
+  local env_file="$project_dir/.env"
+
+  if [ -f "$env_file" ]; then
+    rm "$env_file"
+    echo "Removed $env_file"
+  else
+    echo "No .env to clean."
+  fi
+}
+
+cmd_help() {
+  cat <<EOF
+op-env $VERSION — 1Password-backed secrets management
+
+Usage: op-env <command> [args]
+
+Commands:
+  init          Scaffold .env.tpl and .gitignore in current directory
+  write         Resolve op:// references → .env (run once per session)
+  run <cmd>     Run a command with secrets loaded (sources .env or falls back to op run)
+  check         Validate .env.tpl format and freshness
+  clean         Remove generated .env file
+  help          Show this help
+  version       Show version
+
+The .env.tpl file uses 1Password secret references:
+  VARIABLE=op://Vault/Item/field
+
+op-env searches upward from the current directory to find .env.tpl,
+so it works from any subdirectory in your project.
+
+Python SDK:
+  pip install op-env
+  from op_env import resolve, load
+
+See: https://github.com/Calq-dev/op-env
+EOF
+}
+
+# --- Main ---
+
+case "${1:-help}" in
+  init)    cmd_init ;;
+  write)   cmd_write ;;
+  run)     shift; cmd_run "$@" ;;
+  check)   cmd_check ;;
+  clean)   cmd_clean ;;
+  help)    cmd_help ;;
+  version) echo "op-env $VERSION" ;;
+  *)       echo "Unknown command: $1 (try 'op-env help')" >&2; exit 1 ;;
+esac
