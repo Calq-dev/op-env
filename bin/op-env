@@ -3,12 +3,12 @@
 # https://github.com/Calq-dev/op-env
 set -euo pipefail
 
-VERSION="0.1.0"
+VERSION="0.2.0"
 
 # --- Locate project root and .env.tpl ---
 
 find_tpl() {
-  local dir="$PWD"
+  local dir="${PWD:?PWD is empty}"
   while [ "$dir" != "/" ]; do
     if [ -f "$dir/.env.tpl" ]; then
       echo "$dir"
@@ -16,7 +16,27 @@ find_tpl() {
     fi
     dir="$(dirname "$dir")"
   done
+  # Also check /
+  if [ -f "/.env.tpl" ]; then
+    echo "/"
+    return 0
+  fi
   return 1
+}
+
+# --- Safe .env loader (no shell evaluation) ---
+
+safe_source_env() {
+  local env_file="$1"
+  while IFS= read -r line; do
+    # Skip comments and blank lines
+    [[ "$line" =~ ^[[:space:]]*# ]] && continue
+    [[ "$line" =~ ^[[:space:]]*$ ]] && continue
+    # Skip lines without =
+    [[ "$line" != *=* ]] && continue
+    # Export the variable without shell interpretation
+    export "${line?}"
+  done < "$env_file"
 }
 
 # --- Commands ---
@@ -55,10 +75,25 @@ cmd_write() {
   project_dir="$(find_tpl)" || { echo "ERROR: No .env.tpl found (searched up from $PWD)" >&2; exit 1; }
   local tpl="$project_dir/.env.tpl"
   local out="$project_dir/.env"
+  local tmp
 
   echo "Resolving secrets from 1Password..."
-  op inject -f -i "$tpl" -o "$out"
-  echo "Wrote $out"
+
+  # Atomic write: resolve to temp file, then move into place
+  tmp="$(mktemp "${out}.XXXXXX")"
+  trap 'rm -f "$tmp"' EXIT
+
+  if op inject -f -i "$tpl" -o "$tmp"; then
+    chmod 600 "$tmp"
+    mv "$tmp" "$out"
+    trap - EXIT
+    echo "Wrote $out (mode 600)"
+  else
+    rm -f "$tmp"
+    trap - EXIT
+    echo "ERROR: op inject failed" >&2
+    exit 1
+  fi
 }
 
 cmd_run() {
@@ -73,13 +108,10 @@ cmd_run() {
   local tpl="$project_dir/.env.tpl"
 
   if [ -f "$env_file" ]; then
-    set -a
-    # shellcheck disable=SC1090
-    source "$env_file"
-    set +a
+    safe_source_env "$env_file"
     exec "$@"
   else
-    echo "No .env found, falling back to op run..." >&2
+    echo "No .env found, falling back to op run (requires 1Password auth)..." >&2
     exec op run --env-file="$tpl" -- "$@"
   fi
 }
@@ -98,9 +130,16 @@ cmd_check() {
   echo ""
 
   while IFS= read -r line; do
-    # Skip comments and blank lines
+    # Skip comments and blank lines (tabs + spaces)
     [[ "$line" =~ ^[[:space:]]*# ]] && continue
-    [[ -z "${line// /}" ]] && continue
+    [[ "$line" =~ ^[[:space:]]*$ ]] && continue
+
+    # Lines without = are syntax errors
+    if [[ "$line" != *=* ]]; then
+      echo "  ERROR  malformed line (no =): $line" >&2
+      errors=$((errors + 1))
+      continue
+    fi
 
     local key="${line%%=*}"
     local val="${line#*=}"
@@ -129,8 +168,14 @@ cmd_check() {
 
   # Check if .env exists and is fresh
   if [ -f "$env_file" ]; then
+    # Check permissions
+    local perms
+    perms="$(stat -f '%Lp' "$env_file" 2>/dev/null || stat -c '%a' "$env_file" 2>/dev/null)"
+    if [ "$perms" != "600" ]; then
+      echo "WARNING: .env has mode $perms (should be 600). Run 'op-env write' to fix."
+    fi
+
     if [ "$tpl" -nt "$env_file" ]; then
-      echo ""
       echo "WARNING: .env.tpl is newer than .env — run 'op-env write' to refresh."
     else
       echo ".env is up to date."
@@ -163,7 +208,7 @@ Usage: op-env <command> [args]
 Commands:
   init          Scaffold .env.tpl and .gitignore in current directory
   write         Resolve op:// references → .env (run once per session)
-  run <cmd>     Run a command with secrets loaded (sources .env or falls back to op run)
+  run <cmd>     Run an external command with secrets loaded
   check         Validate .env.tpl format and freshness
   clean         Remove generated .env file
   help          Show this help
@@ -175,9 +220,12 @@ The .env.tpl file uses 1Password secret references:
 op-env searches upward from the current directory to find .env.tpl,
 so it works from any subdirectory in your project.
 
+Note: 'run' works with external commands only (not shell builtins like
+source, export, cd). Use 'op-env run bash -c "..."' for shell commands.
+
 Python SDK:
-  pip install op-env
-  from op_env import resolve, load
+  pip install op-env        # CLI fallback only
+  pip install op-env[sdk]   # with 1Password Python SDK
 
 See: https://github.com/Calq-dev/op-env
 EOF

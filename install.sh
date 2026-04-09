@@ -36,8 +36,16 @@ echo "Linked: $BIN_DEST → $BIN_SRC"
 echo ""
 read -rp "Install Python SDK? (requires pip) [y/N] " install_python
 if [[ "$install_python" =~ ^[Yy]$ ]]; then
-  pip install -e "$SCRIPT_DIR" 2>/dev/null || pip3 install -e "$SCRIPT_DIR"
+  if command -v pip3 &>/dev/null; then
+    pip3 install -e "$SCRIPT_DIR"
+  elif command -v pip &>/dev/null; then
+    pip install -e "$SCRIPT_DIR"
+  else
+    echo "ERROR: pip not found" >&2
+    exit 1
+  fi
   echo "Python SDK installed: from op_env import resolve, load"
+  echo "For 1Password SDK support: pip install op-env[sdk]"
 fi
 
 # --- Verify ---

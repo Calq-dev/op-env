@@ -4,11 +4,11 @@ build-backend = "hatchling.build"
 
 [project]
 name = "op-env"
-version = "0.1.0"
+version = "0.2.0"
 description = "1Password-backed secrets management for development workflows"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.10"
+requires-python = ">=3.9"
 authors = [{ name = "Calq", email = "dev@calq.nl" }]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -29,7 +29,4 @@ Homepage = "https://github.com/Calq-dev/op-env"
 Repository = "https://github.com/Calq-dev/op-env"
 
 [tool.hatch.build.targets.wheel]
-packages = ["lib"]
-
-[tool.hatch.build.targets.wheel.sources]
-"lib" = "op_env"
+packages = ["src/op_env"]
